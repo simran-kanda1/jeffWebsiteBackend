@@ -1,4 +1,4 @@
-// server.js - Backend API for contact form
+// server.js - Fixed Backend API for contact form with proper CORS
 const express = require('express');
 const cors = require('cors');
 const nodemailer = require('nodemailer');
@@ -15,8 +15,7 @@ const requiredEnvVars = [
   'EMAIL_PORT',
   'EMAIL_USER',
   'EMAIL_PASS',
-  'RECIPIENT_EMAIL',
-  'FRONTEND_URL'
+  'RECIPIENT_EMAIL'
 ];
 
 const missingEnvVars = requiredEnvVars.filter(envVar => !process.env[envVar]);
@@ -26,44 +25,77 @@ if (missingEnvVars.length > 0) {
 }
 
 // Security middleware
-app.use(helmet());
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+  crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" }
+}));
 
-// Rate limiting
+// CORS configuration - FIXED VERSION
+const corsOptions = {
+  origin: function (origin, callback) {
+    console.log('Request origin:', origin);
+    
+    // Allow requests with no origin (like mobile apps, curl, Postman)
+    if (!origin) {
+      console.log('No origin - allowing request');
+      return callback(null, true);
+    }
+    
+    const allowedOrigins = [
+      'https://jeffwebsite.onrender.com',           // Your frontend URL
+      'https://jeffwebsitebackend.onrender.com',   // Your backend URL (for testing)
+      'http://localhost:3000',                     // Development frontend
+      'http://localhost:3001',                     // Development backend
+      'http://127.0.0.1:3000',                    // Alternative localhost
+      'http://127.0.0.1:3001'                     // Alternative localhost
+    ];
+    
+    // Add FRONTEND_URL from environment if it exists
+    if (process.env.FRONTEND_URL && !allowedOrigins.includes(process.env.FRONTEND_URL)) {
+      allowedOrigins.push(process.env.FRONTEND_URL);
+    }
+    
+    console.log('Allowed origins:', allowedOrigins);
+    
+    if (allowedOrigins.includes(origin)) {
+      console.log('Origin approved:', origin);
+      callback(null, true);
+    } else {
+      console.log('Origin rejected:', origin);
+      callback(new Error(`CORS policy violation: Origin ${origin} not allowed`));
+    }
+  },
+  credentials: true,
+  optionsSuccessStatus: 200,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+  preflightContinue: false
+};
+
+// Apply CORS before other middleware
+app.use(cors(corsOptions));
+
+// Handle preflight requests explicitly
+app.options('*', cors(corsOptions));
+
+// Body parsing middleware
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Rate limiting - more lenient for production testing
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5, // limit each IP to 5 requests per windowMs for contact form
+  max: 10, // Increased to 10 requests per windowMs for contact form
   message: {
     error: 'Too many contact form submissions from this IP, please try again later.'
   },
   standardHeaders: true,
   legacyHeaders: false,
+  skip: (req) => {
+    // Skip rate limiting for health checks
+    return req.path === '/health';
+  }
 });
-
-// CORS configuration
-const corsOptions = {
-  origin: function (origin, callback) {
-    // Allow requests with no origin (like mobile apps or curl requests)
-    if (!origin) return callback(null, true);
-    
-    const allowedOrigins = [
-      process.env.FRONTEND_URL,
-      'http://localhost:3000', // for development
-      'http://localhost:3001'  // for development
-    ];
-    
-    if (allowedOrigins.indexOf(origin) !== -1) {
-      callback(null, true);
-    } else {
-      callback(new Error('Not allowed by CORS'));
-    }
-  },
-  credentials: true,
-  optionsSuccessStatus: 200
-};
-
-app.use(cors(corsOptions));
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Create email transporter
 const createTransporter = () => {
@@ -76,7 +108,7 @@ const createTransporter = () => {
       pass: process.env.EMAIL_PASS,
     },
     tls: {
-      rejectUnauthorized: false // Only for development, remove in production if using proper SSL
+      rejectUnauthorized: false
     }
   });
 };
@@ -101,6 +133,19 @@ const sanitizeInput = (input) => {
               .trim();
 };
 
+// Root endpoint - helpful for testing
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Jeff Thibodeau Real Estate Contact API',
+    status: 'running',
+    timestamp: new Date().toISOString(),
+    endpoints: [
+      'GET /health - Health check',
+      'POST /api/contact - Submit contact form'
+    ]
+  });
+});
+
 // Health check endpoint
 app.get('/health', (req, res) => {
   res.status(200).json({ 
@@ -110,8 +155,24 @@ app.get('/health', (req, res) => {
   });
 });
 
+// CORS test endpoint
+app.get('/api/test-cors', (req, res) => {
+  res.json({
+    message: 'CORS is working!',
+    origin: req.get('Origin'),
+    timestamp: new Date().toISOString()
+  });
+});
+
 // Contact form endpoint
 app.post('/api/contact', limiter, async (req, res) => {
+  console.log('Contact form submission received:', {
+    origin: req.get('Origin'),
+    userAgent: req.get('User-Agent'),
+    ip: req.ip,
+    body: { ...req.body, email: '***', phone: '***' } // Log without sensitive data
+  });
+
   try {
     const { name, email, phone, message, property } = req.body;
 
@@ -199,6 +260,8 @@ app.post('/api/contact', limiter, async (req, res) => {
       text: emailContent.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ') // Strip HTML for text version
     };
 
+    console.log('Attempting to send email...');
+    
     // Send email
     const info = await transporter.sendMail(mailOptions);
     
@@ -232,13 +295,18 @@ app.post('/api/contact', limiter, async (req, res) => {
   }
 });
 
-// 404 handler
+// 404 handler for undefined routes
 app.use('*', (req, res) => {
+  console.log(`404 - Route not found: ${req.method} ${req.originalUrl}`);
   res.status(404).json({
     error: 'Endpoint not found',
+    requestedUrl: req.originalUrl,
+    method: req.method,
     availableEndpoints: [
-      'GET /health',
-      'POST /api/contact'
+      'GET / - API information',
+      'GET /health - Health check',
+      'GET /api/test-cors - CORS test',
+      'POST /api/contact - Submit contact form'
     ]
   });
 });
@@ -253,6 +321,18 @@ app.use((error, req, res, next) => {
     timestamp: new Date().toISOString()
   });
 
+  // Handle CORS errors specifically
+  if (error.message.includes('CORS policy violation')) {
+    return res.status(403).json({
+      error: 'CORS policy violation',
+      message: error.message,
+      allowedOrigins: [
+        'https://jeffwebsite.onrender.com',
+        'http://localhost:3000'
+      ]
+    });
+  }
+
   res.status(500).json({
     error: 'Internal server error',
     details: process.env.NODE_ENV === 'development' ? error.message : undefined
@@ -263,6 +343,8 @@ app.use((error, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`🚀 Contact form API server running on port ${PORT}`);
   console.log(`📧 Email service configured for: ${process.env.RECIPIENT_EMAIL}`);
-  console.log(`🌍 CORS enabled for: ${process.env.FRONTEND_URL}`);
-  console.log(`🔒 Rate limiting: 5 requests per 15 minutes per IP`);
+  console.log(`🌍 CORS enabled for: https://jeffwebsite.onrender.com`);
+  console.log(`🔒 Rate limiting: 10 requests per 15 minutes per IP`);
+  console.log(`🏥 Health check available at: /health`);
+  console.log(`🧪 CORS test available at: /api/test-cors`);
 });
